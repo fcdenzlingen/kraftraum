@@ -1524,7 +1524,7 @@ function BookingSheet({
   edit,
   block
 }) {
-  const [date, setDate] = useState(toInputDate(edit ? new Date(edit.start) : new Date()));
+  const [date, setDate] = useState(toInputDate(edit ? new Date(edit.start) : new Date().getHours() >= 18 ? addDays(new Date(), 1) : new Date()));
   const [from, setFrom] = useState(edit ? fmtTime(new Date(edit.start)) : '18:00');
   const [to, setTo] = useState(edit ? fmtTime(new Date(edit.end)) : '19:30');
   const [rep, setRep] = useState(false);
@@ -1557,7 +1557,8 @@ function BookingSheet({
   const nextB = dayList.filter(b => b.start >= e.getTime()).sort((a, b) => a.start - b.start)[0];
   const field = 'block w-full min-w-0 max-w-full h-12 rounded-xl border border-slate-300 px-3 text-base bg-white appearance-none';
   const t = team(me.team);
-  const canSave = block ? true : rep && !edit ? free.length > 0 : firstClash.length === 0;
+  const past = (edit ? e.getTime() : s.getTime()) < Date.now() - 5 * 60000;
+  const canSave = past ? false : block ? true : rep && !edit ? free.length > 0 : firstClash.length === 0;
   const save = () => {
     const series = rep && !edit ? uid() : edit ? edit.series : undefined;
     const base = block ? {
@@ -1672,7 +1673,9 @@ function BookingSheet({
     style: {
       background: bColor(b)
     }
-  }), fmtTime(new Date(b.start)), "–", fmtTime(new Date(b.end)), " · ", bName(b)))), rep && !edit ? /*#__PURE__*/React.createElement("div", {
+  }), fmtTime(new Date(b.start)), "–", fmtTime(new Date(b.end)), " · ", bName(b)))), past ? /*#__PURE__*/React.createElement("div", {
+    className: "rounded-xl border text-sm p-3 font-semibold bg-red-50 border-red-300 text-red-900"
+  }, "Diese Zeit ist schon vorbei.") : rep && !edit ? /*#__PURE__*/React.createElement("div", {
     className: 'rounded-xl border text-sm p-3 font-semibold ' + (clashed.length ? 'bg-amber-50 border-amber-300 text-amber-900' : 'bg-emerald-50 border-emerald-300 text-emerald-900')
   }, free.length, " ", free.length === 1 ? 'Termin' : 'Termine', " frei", clashed.length > 0 && /*#__PURE__*/React.createElement("span", null, " · ", clashed.length, " schon belegt und werden übersprungen (", clashed.map(([os]) => os.getDate() + '.' + (os.getMonth() + 1) + '.').join(', '), ")")) : firstClash.length > 0 ? /*#__PURE__*/React.createElement("div", {
     className: 'rounded-xl border text-sm p-3 font-semibold ' + (block ? 'bg-amber-50 border-amber-300 text-amber-900' : 'bg-red-50 border-red-300 text-red-900')
@@ -2887,6 +2890,17 @@ function fb() {
   return fbDb;
 }
 const toList = v => v ? Object.values(v).filter(Boolean) : [];
+const clean = o => {
+  const r = {};
+  Object.keys(o).forEach(k => {
+    r[k] = o[k] === null || o[k] === undefined ? null : JSON.parse(JSON.stringify(o[k]));
+  });
+  return r;
+};
+const write = upd => fb().ref(ROOT).update(clean(upd)).catch(e => {
+  console.error(e);
+  alert('Speichern hat nicht geklappt. Bitte Internet prüfen und nochmal versuchen.');
+});
 function useStore(isPlayer) {
   const [shared, setShared] = useState({
     bookings: [],
@@ -2913,9 +2927,17 @@ function useStore(isPlayer) {
   useEffect(() => {
     const db = fb();
     const subs = [];
+    const PATHS = [...LIST_KEYS, 'checkins', 'wallPhotos', 'settings'];
+    const seen = new Set();
     const on = (path, fn) => {
       const r = db.ref(ROOT + '/' + path);
-      const cb = snap => fn(snap.val());
+      const cb = snap => {
+        fn(snap.val());
+        if (!seen.has(path)) {
+          seen.add(path);
+          if (seen.size === PATHS.length) setLoaded(true);
+        }
+      };
       r.on('value', cb);
       subs.push(() => r.off('value', cb));
     };
@@ -2937,13 +2959,19 @@ function useStore(isPlayer) {
         heatLevel: v && v.heatLevel || '2',
         rulesVersion: v && v.rulesVersion || 1
       }));
-      setLoaded(true);
     });
     const c = db.ref('.info/connected');
-    const cc = snap => setOnline(!!snap.val());
+    let t = null;
+    const cc = snap => {
+      clearTimeout(t);
+      if (snap.val()) setOnline(true);else t = setTimeout(() => setOnline(false), 4000);
+    };
     c.on('value', cc);
     subs.push(() => c.off('value', cc));
-    return () => subs.forEach(f => f());
+    return () => {
+      clearTimeout(t);
+      subs.forEach(f => f());
+    };
   }, []);
 
   // Wartung: vergessene Check-ins nach 3 Std. beenden, Protokoll nach 4 Wochen kürzen (letzte 10 bleiben)
@@ -2968,7 +2996,7 @@ function useStore(isPlayer) {
     shared.reports.forEach(r => {
       if (!r.open && now - r.at > 28 * 864e5) upd['reports/' + r.id] = null;
     });
-    if (Object.keys(upd).length) fb().ref(ROOT).update(upd);
+    if (Object.keys(upd).length) write(upd);
     ['trainerCheckin', 'playerCheckin'].forEach(k => {
       const c = local[k];
       if (c && !shared.checkins[c.id]) {
@@ -2986,8 +3014,9 @@ function useStore(isPlayer) {
   };
   dbRef.current = db;
   const setDb = nextOrFn => {
-    const cur = dbRef.current;
-    const next = typeof nextOrFn === 'function' ? nextOrFn(cur) : nextOrFn;
+    const isFn = typeof nextOrFn === 'function';
+    const cur = isFn ? dbRef.current : db;
+    const next = isFn ? nextOrFn(cur) : nextOrFn;
     const upd = {};
     LIST_KEYS.forEach(k => {
       if (next[k] === cur[k] || !next[k]) return;
@@ -3016,7 +3045,7 @@ function useStore(isPlayer) {
       if (cur[k]) upd['checkins/' + cur[k].id] = null;
       if (next[k]) upd['checkins/' + next[k].id] = next[k];
     });
-    if (Object.keys(upd).length) fb().ref(ROOT).update(upd);
+    if (Object.keys(upd).length) write(upd);
     const nl = {};
     let changed = false;
     [...LOCAL_KEYS, 'autoOpened'].forEach(k => {
